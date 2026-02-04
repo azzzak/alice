@@ -7,16 +7,11 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math/rand"
 	"net/http"
 	"net/http/httputil"
 	"sync"
 	"time"
 )
-
-func init() {
-	rand.Seed(time.Now().UnixNano())
-}
 
 // Kit структура для передачи данных в главный цикл.
 type Kit struct {
@@ -36,8 +31,9 @@ func (k Kit) Init() (*Request, *Response) {
 // Options структура с настройками.
 type Options struct {
 	AutoPong bool
-	Timeout  time.Duration
 	Debug    bool
+	Timeout  time.Duration
+	mux      *http.ServeMux
 }
 
 // AutoPong автоматический ответ на технические сообщения ping, проверяющие работоспособность навыка. По умолчанию включено.
@@ -64,6 +60,13 @@ func Debug(b bool) func(*Options) {
 	}
 }
 
+// WithMux позволяет указать собственный HTTP-мультиплексор для регистрации обработчика вебхука.
+func WithMux(mux *http.ServeMux) func(*Options) {
+	return func(opts *Options) {
+		opts.mux = mux
+	}
+}
+
 // Stream канал, передающий данные в основной цикл.
 type Stream <-chan Kit
 
@@ -74,8 +77,12 @@ type Handler func(k Kit) *Response
 func (updates Stream) Loop(f Handler) {
 	for kit := range updates {
 		go func(k Kit) {
-			k.c <- f(k)
-			close(k.c)
+			defer close(k.c)
+			result := f(k)
+			select {
+			case k.c <- result:
+			case <-k.Ctx.Done():
+			}
 		}(kit)
 	}
 }
@@ -86,13 +93,14 @@ func ListenForWebhook(hook string, opts ...func(*Options)) Stream {
 		AutoPong: true,
 		Timeout:  3000,
 		Debug:    false,
+		mux:      http.DefaultServeMux,
 	}
 	for _, opt := range opts {
 		opt(&conf)
 	}
 
 	stream := make(chan Kit, 1)
-	http.HandleFunc(hook, webhook(conf, stream))
+	conf.mux.HandleFunc(hook, webhook(conf, stream))
 
 	return stream
 }
@@ -113,7 +121,7 @@ func webhook(conf Options, stream chan<- Kit) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		defer r.Body.Close()
 
-		ctx, cancel := context.WithTimeout(r.Context(), conf.Timeout*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), conf.Timeout*time.Millisecond)
 		defer cancel()
 
 		if conf.Debug {
@@ -152,7 +160,7 @@ func webhook(conf Options, stream chan<- Kit) http.HandlerFunc {
 
 		req.Bearer = r.Header.Get("Authorization")
 
-		back := make(chan *Response)
+		back := make(chan *Response, 1)
 		stream <- Kit{
 			Req:  req,
 			Resp: resp,
